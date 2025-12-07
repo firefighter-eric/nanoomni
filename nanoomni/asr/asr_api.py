@@ -1,71 +1,85 @@
+# -*- coding: utf-8 -*-
 """
-实时语音识别 (ASR) API，基于 OpenAI Whisper
+实时语音识别 (ASR) API，基于 OpenAI Whisper (Transformers)
 """
-import whisper
-import numpy as np
-import gradio as gr
-from typing import Optional, Tuple
-import torch
+import sys
 import os
+import torch
+from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor, pipeline
+import gradio as gr
 
 
 class WhisperASR:
-    """Whisper ASR 封装类"""
+    """Whisper ASR 封装类（使用 Transformers）"""
     
-    def __init__(self, model_name: str = "base"):
+    def __init__(self, model_id: str = "data/models/openai/whisper-large-v3-turbo"):
         """
         初始化 Whisper 模型
         
         Args:
-            model_name: 模型名称，可选 'tiny', 'base', 'small', 'medium', 'large'
+            model_id: 模型路径或 HuggingFace 模型 ID
         """
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        print(f"正在加载 Whisper {model_name} 模型到 {self.device}...")
-        self.model = whisper.load_model(model_name, download_root='data/models', device=self.device)
-        print(f"模型已成功加载到 {self.device}")
+        self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        self.dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+        
+        print(f"正在加载 Whisper 模型从 {model_id}...")
+        print(f"设备: {self.device}, 数据类型: {self.dtype}")
+        
+        # 加载模型
+        self.model = AutoModelForSpeechSeq2Seq.from_pretrained(
+            model_id, 
+            dtype=self.dtype, 
+            low_cpu_mem_usage=True,
+        )
+        self.model.to(self.device)
+        print("模型加载完成")
+        
+        # 加载处理器
+        self.processor = AutoProcessor.from_pretrained(model_id)
+        
+        # 创建 pipeline
+        self.pipe = pipeline(
+            "automatic-speech-recognition",
+            model=self.model,
+            tokenizer=self.processor.tokenizer,
+            feature_extractor=self.processor.feature_extractor,
+            dtype=self.dtype,
+            device=self.device,
+        )
+        print("ASR Pipeline 初始化完成")
     
-    def transcribe(self, audio_path: str, language: Optional[str] = None) -> dict:
-        """
-        转录音频文件
-        
-        Args:
-            audio_path: 音频文件路径
-            language: 语言代码（如 'zh', 'en'），None 表示自动检测
-        
-        Returns:
-            包含转录结果的字典
-        """
-        options = {
-            'fp16': torch.cuda.is_available()  # 仅在 GPU 上使用 FP16
-        }
-        if language:
-            options['language'] = language
-        
-        result = self.model.transcribe(audio_path, **options)
-        return result
     
-    def transcribe_with_timestamps(self, audio_path: str, language: Optional[str] = None) -> str:
+    def transcribe_with_timestamps(self, audio_path: str) -> str:
         """
         转录音频并返回带时间戳的文本
         
         Args:
             audio_path: 音频文件路径
-            language: 语言代码
         
         Returns:
             带时间戳的转录文本
         """
-        result = self.transcribe(audio_path, language)
+        result = self.pipe(audio_path, return_timestamps=True)
         
-        output = f"检测到的语言: {result.get('language', 'unknown')}\n\n"
-        output += f"完整文本:\n{result['text']}\n\n"
-        output += "分段转录:\n" + "="*50 + "\n"
+        # output = f"完整文本:\n{result['text']}\n\n"
+        output = ''
         
-        for segment in result['segments']:
-            start = segment['start']
-            end = segment['end']
-            text = segment['text']
-            output += f"[{start:.2f}s - {end:.2f}s] {text}\n"
+        # 如果有详细的时间戳信息
+        if "chunks" in result and result["chunks"]:
+            output += "分段转录:\n" + "="*50 + "\n"
+            for chunk in result["chunks"]:
+                timestamp = chunk['timestamp']
+                text = chunk['text']
+                if isinstance(timestamp, tuple) and len(timestamp) == 2:
+                    start, end = timestamp
+                    if start is not None and end is not None:
+                        output += f"[{start:.2f}s - {end:.2f}s] {text}\n"
+                    elif start is not None:
+                        output += f"[{start:.2f}s - ] {text}\n"
+                    else:
+                        output += f"{text}\n"
+                else:
+                    output += f"[{timestamp}] {text}\n"
         
         return output
 
@@ -74,57 +88,44 @@ def create_gradio_interface():
     """创建 Gradio 界面"""
     
     # 初始化 ASR 模型
-    asr = WhisperASR(model_name="base")
+    asr = WhisperASR(model_id="data/models/openai/whisper-large-v3-turbo")
     
-    def process_audio(audio_input, language_choice):
+    def process_audio(audio_input):
         """
         处理音频输入
         
         Args:
-            audio_input: 音频文件路径或 (sample_rate, audio_data) 元组
-            language_choice: 用户选择的语言
+            audio_input: 音频文件路径
         
         Returns:
             转录文本
         """
         if audio_input is None:
-            return "请先录制或上传音频"
+            return "Please record or upload audio first"
                 
         # 验证路径
         if not os.path.exists(audio_input):
-            return f"错误: 音频文件路径不存在: {audio_input}"
-        
-        # 设置语言参数
-        lang = None if language_choice == "自动检测" else language_choice
+            return f"Error: Audio file path does not exist: {audio_input}"
         
         try:
-            result = asr.transcribe_with_timestamps(audio_input, language=lang)
+            result = asr.transcribe_with_timestamps(audio_input)
             return result
         except Exception as e:
             error_msg = str(e)
-            if "ffmpeg" in error_msg.lower():
-                return f"转录出错: {error_msg}\n\n请确保 ffmpeg 已安装并重启应用"
-            return f"转录出错: {error_msg}"
+            return f"Error: {error_msg}"
     
     # 创建界面
-    with gr.Blocks(title="Whisper 实时语音识别") as demo:
+    with gr.Blocks(title="Whisper Real-time Speech Recognition") as demo:
         gr.Markdown(
             """
-            # 🎙️ Whisper 实时语音识别
+            # 🎙️ Whisper Real-time Speech Recognition
             
-            使用 OpenAI Whisper 模型进行语音识别，支持多种语言
+            Using OpenAI Whisper Large V3 Turbo model for speech recognition
             """
         )
         
         with gr.Row():
             with gr.Column():
-                # 语言选择
-                language = gr.Dropdown(
-                    choices=["自动检测", "zh", "en", "ja", "ko", "fr", "de", "es", "ru"],
-                    value="自动检测",
-                    label="语言选择"
-                )
-                
                 # 音频输入选项卡
                 with gr.Tab("🎤 实时录音"):
                     audio_mic = gr.Audio(
@@ -142,7 +143,7 @@ def create_gradio_interface():
                     )
                     transcribe_file_btn = gr.Button("转录文件", variant="primary")
             
-            with gr.Column():
+            with gr.Column(scale=2):
                 output = gr.Textbox(
                     label="转录结果",
                     lines=20,
@@ -152,13 +153,13 @@ def create_gradio_interface():
         # 绑定事件
         transcribe_mic_btn.click(
             fn=process_audio,
-            inputs=[audio_mic, language],
+            inputs=[audio_mic],
             outputs=output
         )
         
         transcribe_file_btn.click(
             fn=process_audio,
-            inputs=[audio_file, language],
+            inputs=[audio_file],
             outputs=output
         )
         
@@ -167,12 +168,9 @@ def create_gradio_interface():
             ### 使用说明
             - **实时录音**: 点击麦克风图标开始录音，再次点击停止，然后点击"转录录音"按钮
             - **上传文件**: 上传音频文件（支持 mp3, wav, m4a 等格式），然后点击"转录文件"按钮
-            - **语言选择**: 可以指定语言或使用自动检测
             
-            ### 支持的模型
-            当前使用: `base` 模型（平衡速度和准确度）
-            
-            可选模型: tiny < base < small < medium < large（精度递增，速度递减）
+            ### 当前模型
+            使用 `whisper-large-v3-turbo` 模型（高精度且速度优化）
             """
         )
     

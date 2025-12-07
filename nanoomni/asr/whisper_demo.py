@@ -1,32 +1,46 @@
+# -*- coding: utf-8 -*-
+import sys
+import os
 import torch
-from transformers import AutoModelForSpeechSeq2Seq, AutoTokenizer,  WhisperFeatureExtractor, pipeline
+from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor, pipeline
 from datasets import load_dataset
 
 
 device = "cuda:0" if torch.cuda.is_available() else "cpu"
 torch_dtype = torch.float16 if torch.cuda.is_available() else torch.float32
 
-model_id = "openai/whisper-large-v3"
+model_id = "data/models/openai/whisper-large-v3-turbo"
 
 model = AutoModelForSpeechSeq2Seq.from_pretrained(
-    model_id, torch_dtype=torch_dtype, low_cpu_mem_usage=True, use_safetensors=True
+    model_id,
+    dtype=torch_dtype,
+    low_cpu_mem_usage=True,
 )
 model.to(device)
+print("Model loaded")
 
-tokenizer = AutoTokenizer.from_pretrained(model_id)
-processor = WhisperFeatureExtractor.from_pretrained(model_id)
+processor = AutoProcessor.from_pretrained(model_id)
 
 pipe = pipeline(
     "automatic-speech-recognition",
     model=model,
-    tokenizer=tokenizer,
-    feature_extractor=processor,
-    torch_dtype=torch_dtype,
+    tokenizer=processor.tokenizer,
+    feature_extractor=processor.feature_extractor,
+    dtype=torch_dtype,
     device=device,
 )
 
-dataset = load_dataset("distil-whisper/librispeech_long", "clean", split="validation")
-sample = dataset[0]["audio"]
+input_path= 'data/test/sample1.flac'
 
-result = pipe(sample)
+
+result = pipe(
+    input_path,
+    generate_kwargs={"task": "transcribe"},
+    return_timestamps=True
+)
 print(result["text"])
+
+# 如果想看详细的时间戳信息
+if "chunks" in result:
+    for chunk in result["chunks"]:
+        print(f"[{chunk['timestamp']}] {chunk['text']}")
